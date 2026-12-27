@@ -1,0 +1,43 @@
+[Unit]
+Description=Tirion Ember Zero-Knowledge Family Status Relay
+Documentation=https://github.com/tirion-tools/ember-relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ember-relay
+Group=ember-relay
+ExecStart=/usr/local/bin/ember-relay \
+  --listen 127.0.0.1:8091 \
+  --data-dir /var/lib/ember-relay \
+  --max-boxes 100000 \
+  --workers 32
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+# Process & filesystem hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+ReadWritePaths=/var/lib/ember-relay
+LimitNOFILE=4096
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
