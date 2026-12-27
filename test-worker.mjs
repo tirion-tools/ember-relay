@@ -4,6 +4,8 @@ import worker from "./worker.js";
 
 function makeEnv() {
   const map = new Map();
+  const outbound = [];
+  let nextPushStatus = 200;
   return {
     BOXES: {
       async put(k, v, opts) {
@@ -16,6 +18,14 @@ function makeEnv() {
         map.delete(k);
       },
     },
+    async _fetch(url, init) {
+      outbound.push({ url, init });
+      return new Response("ok", { status: nextPushStatus });
+    },
+    _setPushStatus(s) {
+      nextPushStatus = s;
+    },
+    _outbound: outbound,
     _map: map,
   };
 }
@@ -41,6 +51,7 @@ const validEnvelope = (extra = {}) =>
   const j = await res.json();
   assert.equal(j.service, "ember-relay");
   assert.equal(j.zero_knowledge, true);
+  assert.equal(j.doorbell_push, true);
 }
 
 // 2. Unknown mailbox -> 404
@@ -139,7 +150,111 @@ const validEnvelope = (extra = {}) =>
   assert.equal(okTok.status, 200);
 }
 
-// 8. DELETE requires matching write token
+// 8. Doorbell push registration rejects SSRF / private hosts / non-HTTPS
+{
+  for (const badEndpoint of [
+    "http://ntfy.sh/test",
+    "https://127.0.0.1/hook",
+    "https://169.254.169.254/latest/meta-data",
+    "https://10.0.0.1/push",
+    "https://user:pass@ntfy.sh/test",
+  ]) {
+    const res = await worker.fetch(
+      new Request(`https://ember.tirion.tools/v1/push/${box}`, {
+        method: "POST",
+        body: JSON.stringify({
+          sub_id: "0123456789abcdef",
+          kind: "unifiedpush",
+          endpoint: badEndpoint,
+        }),
+      }),
+      env
+    );
+    assert.equal(res.status, 400, `should reject ${badEndpoint}`);
+  }
+}
+
+// 9. Register UnifiedPush doorbell -> non-urgent PUT does NOT ring; X-Ember-Urgent: 1 rings with content-free mailbox_id only
+{
+  const reg = await worker.fetch(
+    new Request(`https://ember.tirion.tools/v1/push/${box}`, {
+      method: "POST",
+      body: JSON.stringify({
+        sub_id: "0123456789abcdef",
+        kind: "unifiedpush",
+        endpoint: "https://ntfy.sh/up-ember-test-12345",
+      }),
+    }),
+    env
+  );
+  assert.equal(reg.status, 200);
+
+  // Normal (non-urgent) check-in: zero outbound doorbell calls
+  env._outbound.length = 0;
+  const calmPut = await worker.fetch(
+    new Request(`https://ember.tirion.tools/v1/box/${box}`, {
+      method: "PUT",
+      headers: { "X-Write-Token": writeToken },
+      body: validEnvelope(),
+    }),
+    env
+  );
+  assert.equal(calmPut.status, 200);
+  assert.equal(env._outbound.length, 0);
+
+  // Urgent check-in: content-free doorbell fires immediately with ONLY { v: 1, mailbox_id }
+  const urgentPut = await worker.fetch(
+    new Request(`https://ember.tirion.tools/v1/box/${box}`, {
+      method: "PUT",
+      headers: { "X-Write-Token": writeToken, "X-Ember-Urgent": "1" },
+      body: validEnvelope(),
+    }),
+    env
+  );
+  assert.equal(urgentPut.status, 200);
+  assert.equal(env._outbound.length, 1);
+  assert.equal(env._outbound[0].url, "https://ntfy.sh/up-ember-test-12345");
+  const ping = JSON.parse(env._outbound[0].init.body);
+  assert.deepEqual(ping, { v: 1, mailbox_id: box });
+
+  // Expired push endpoint (410 Gone) is auto-pruned
+  env._outbound.length = 0;
+  env._setPushStatus(410);
+  await worker.fetch(
+    new Request(`https://ember.tirion.tools/v1/box/${box}`, {
+      method: "PUT",
+      headers: { "X-Write-Token": writeToken, "X-Ember-Urgent": "1" },
+      body: validEnvelope(),
+    }),
+    env
+  );
+  assert.equal(env._map.has(`push:${box}`), false);
+  env._setPushStatus(200);
+}
+
+// 10. Explicit DELETE /v1/push/<box>/<sub_id> unregisters cleanly
+{
+  await worker.fetch(
+    new Request(`https://ember.tirion.tools/v1/push/${box}`, {
+      method: "POST",
+      body: JSON.stringify({
+        sub_id: "fedcba9876543210",
+        kind: "unifiedpush",
+        endpoint: "https://ntfy.sh/up-ember-del",
+      }),
+    }),
+    env
+  );
+  assert.equal(env._map.has(`push:${box}`), true);
+  const delPush = await worker.fetch(
+    new Request(`https://ember.tirion.tools/v1/push/${box}/fedcba9876543210`, { method: "DELETE" }),
+    env
+  );
+  assert.equal(delPush.status, 204);
+  assert.equal(env._map.has(`push:${box}`), false);
+}
+
+// 11. DELETE box requires matching write token and also clears push subscriptions
 {
   const badDel = await worker.fetch(
     new Request(`https://ember.tirion.tools/v1/box/${box}`, {
