@@ -20,12 +20,15 @@ aws-lc-rs = { version = "1.12", default-features = false, features = ["aws-lc-sy
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 hex = { version = "0.4", default-features = false, features = ["std"] }
 httparse = { version = "1.10", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "rustls-tls-webpki-roots"] }
 serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
 subtle = { version = "2.6", default-features = false, features = ["std"] }
-ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 url = "=2.5.9"
+
+[dev-dependencies]
+ureq = { version = "3.6", default-features = false }
 
 [profile.release]
 opt-level = 3

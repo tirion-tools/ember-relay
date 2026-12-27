@@ -8,8 +8,8 @@ use std::thread;
 use std::time::Duration;
 
 use ember_relay::{
-    ApnsConfig, DEFAULT_MAX_BOXES, DEFAULT_WORKERS, FileStore, LivePushDispatcher, RelayState,
-    bind_listener, now_unix_secs, serve,
+    ApnsConfig, DEFAULT_MAX_BOXES, DEFAULT_PUSH_WORKERS, DEFAULT_WORKERS, FileStore,
+    LivePushDispatcher, RelayState, bind_listener, now_unix_secs, serve,
 };
 
 struct CliArgs {
@@ -88,10 +88,11 @@ fn main() -> ExitCode {
     };
 
     let apns = ApnsConfig::from_env();
-    let state = Arc::new(RelayState {
+    let state = Arc::new(RelayState::with_async_push(
         store,
-        dispatcher: Arc::new(LivePushDispatcher::new(apns)),
-    });
+        Arc::new(LivePushDispatcher::new(apns)),
+        DEFAULT_PUSH_WORKERS,
+    ));
 
     let (listener, local_addr) = match bind_listener(&args.listen) {
         Ok(pair) => pair,
@@ -108,7 +109,7 @@ fn main() -> ExitCode {
         while !sweep_stop.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_secs(600));
             if !sweep_stop.load(Ordering::Relaxed) {
-                let _ = sweep_state.store.sweep_expired(now_unix_secs());
+                let _ = sweep_state.sweep_expired(now_unix_secs());
             }
         }
     });

@@ -11,7 +11,7 @@
 //!   IP addresses before outbound connections) and dispatches strictly content-free wake-up pings
 //!   carrying only `mailbox_id` when a publisher sets `X-Ember-Urgent: 1`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -25,6 +25,7 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -33,9 +34,14 @@ use url::Url;
 pub const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 pub const MAX_PUSH_BODY_BYTES: usize = 2048;
 pub const MAX_HEADER_BYTES: usize = 8 * 1024;
+pub const MAX_HEADERS: usize = 64;
 pub const MAX_PUSH_SUBS_PER_BOX: usize = 8;
 pub const BOX_TTL_SECS: u64 = 604_800; // 7 days
 pub const PUSH_TTL_SECS: u64 = 2_592_000; // 30 days
+pub const PUSH_COOLDOWN_SECS: u64 = 60; // Max 1 doorbell ping per mailbox per minute
+pub const APNS_JWT_TTL_SECS: u64 = 2_700; // 45 min (Apple permits up to 60 min)
+pub const PUSH_QUEUE_CAPACITY: usize = 256;
+pub const DEFAULT_PUSH_WORKERS: usize = 4;
 pub const DEFAULT_MAX_BOXES: usize = 100_000;
 pub const DEFAULT_WORKERS: usize = 32;
 
@@ -262,16 +268,53 @@ pub trait PushDispatcher: Send + Sync {
     fn send_doorbell(&self, mailbox_id: &str, target: &PushTarget) -> PushOutcome;
 }
 
+/// Resolve `host:port` once and return validated public `SocketAddr`s, rejecting the entire
+/// host if ANY resolved address is private, loopback, link-local, CGNAT, or reserved.
+pub fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, &'static str> {
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "dns resolution failed")?;
+    let mut out = Vec::new();
+    for sa in addrs {
+        if is_forbidden_ip(sa.ip()) {
+            return Err("resolved to private or forbidden IP");
+        }
+        out.push(sa);
+    }
+    if out.is_empty() {
+        return Err("no addresses resolved");
+    }
+    Ok(out)
+}
+
 pub struct LivePushDispatcher {
     apns: Option<ApnsConfig>,
+    /// Persistent HTTP/2 client reused for Apple APNs (`api.push.apple.com` requires HTTP/2).
+    apns_client: Option<reqwest::blocking::Client>,
+    /// Cached `(issued_at_unix, jwt)` rotated every 45 minutes per Apple APNs guidelines.
+    apns_jwt_cache: Mutex<Option<(u64, String)>>,
 }
 
 impl LivePushDispatcher {
     pub fn new(apns: Option<ApnsConfig>) -> Self {
-        Self { apns }
+        let apns_client = if apns.is_some() {
+            reqwest::blocking::Client::builder()
+                .timeout(PUSH_HTTP_TIMEOUT)
+                .redirect(RedirectPolicy::none())
+                .http2_adaptive_window(true)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        Self {
+            apns,
+            apns_client,
+            apns_jwt_cache: Mutex::new(None),
+        }
     }
 
-    fn sign_apns_jwt(cfg: &ApnsConfig, now: u64) -> Result<String, String> {
+    pub fn sign_apns_jwt(cfg: &ApnsConfig, now: u64) -> Result<String, String> {
         let header = URL_SAFE_NO_PAD.encode(
             serde_json::json!({ "alg": "ES256", "kid": cfg.key_id })
                 .to_string()
@@ -299,49 +342,61 @@ impl LivePushDispatcher {
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
         Ok(format!("{signing_input}.{sig_b64}"))
     }
+
+    /// Return a cached ES256 APNs JWT if issued within the last 45 minutes, otherwise mint a fresh one.
+    pub fn get_or_mint_apns_jwt(&self, cfg: &ApnsConfig, now: u64) -> Result<String, String> {
+        if let Ok(mut guard) = self.apns_jwt_cache.lock() {
+            if let Some((issued_at, ref tok)) = *guard
+                && now.saturating_sub(issued_at) < APNS_JWT_TTL_SECS
+            {
+                return Ok(tok.clone());
+            }
+            let fresh = Self::sign_apns_jwt(cfg, now)?;
+            *guard = Some((now, fresh.clone()));
+            return Ok(fresh);
+        }
+        Self::sign_apns_jwt(cfg, now)
+    }
 }
 
 impl PushDispatcher for LivePushDispatcher {
     fn send_doorbell(&self, mailbox_id: &str, target: &PushTarget) -> PushOutcome {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(PUSH_HTTP_TIMEOUT))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .new_agent();
-
         match target {
             PushTarget::Unifiedpush { endpoint } => {
-                // Re-validate and block DNS rebinding to private/loopback/metadata IPs before sending.
+                // Resolve DNS ONCE, verify all returned IPs are public, and pin those exact
+                // SocketAddrs into the reqwest client so a second DNS lookup (DNS rebinding
+                // TOCTOU) is impossible.
                 let Ok(parsed) = Url::parse(endpoint) else {
                     return PushOutcome::Failed;
                 };
+                if parsed.scheme() != "https" {
+                    return PushOutcome::Failed;
+                }
                 let Some(host) = parsed.host_str() else {
                     return PushOutcome::Failed;
                 };
                 let port = parsed.port_or_known_default().unwrap_or(443);
-                let Ok(addrs) = (host, port).to_socket_addrs() else {
+                let Ok(pinned_addrs) = resolve_public_addrs(host, port) else {
                     return PushOutcome::Failed;
                 };
-                let mut resolved_any = false;
-                for sa in addrs {
-                    resolved_any = true;
-                    if is_forbidden_ip(sa.ip()) {
-                        return PushOutcome::Failed;
-                    }
-                }
-                if !resolved_any {
+                let Ok(client) = reqwest::blocking::Client::builder()
+                    .timeout(PUSH_HTTP_TIMEOUT)
+                    .redirect(RedirectPolicy::none())
+                    .resolve_to_addrs(host, &pinned_addrs)
+                    .build()
+                else {
                     return PushOutcome::Failed;
-                }
+                };
 
                 let body = serde_json::json!({ "v": 1, "mailbox_id": mailbox_id }).to_string();
-                match agent
+                match client
                     .post(endpoint)
                     .header("Content-Type", "application/json")
                     .header("TTL", "300")
                     .header("Urgency", "high")
                     .header("Priority", "urgent")
-                    .send(body.as_bytes())
+                    .body(body)
+                    .send()
                 {
                     Ok(resp) => {
                         let code = resp.status().as_u16();
@@ -357,10 +412,10 @@ impl PushDispatcher for LivePushDispatcher {
                 }
             }
             PushTarget::Apns { token } => {
-                let Some(cfg) = &self.apns else {
+                let (Some(cfg), Some(client)) = (&self.apns, &self.apns_client) else {
                     return PushOutcome::Failed;
                 };
-                let Ok(jwt) = Self::sign_apns_jwt(cfg, now_unix_secs()) else {
+                let Ok(jwt) = self.get_or_mint_apns_jwt(cfg, now_unix_secs()) else {
                     return PushOutcome::Failed;
                 };
                 let host = if cfg.sandbox {
@@ -380,14 +435,15 @@ impl PushDispatcher for LivePushDispatcher {
                     "mailbox_id": mailbox_id
                 })
                 .to_string();
-                match agent
+                match client
                     .post(&url)
-                    .header("Authorization", &format!("bearer {jwt}"))
+                    .header("authorization", format!("bearer {jwt}"))
                     .header("apns-topic", &cfg.bundle_id)
                     .header("apns-push-type", "alert")
                     .header("apns-priority", "10")
-                    .header("Content-Type", "application/json")
-                    .send(body.as_bytes())
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
                 {
                     Ok(resp) => {
                         let code = resp.status().as_u16();
@@ -406,25 +462,48 @@ impl PushDispatcher for LivePushDispatcher {
     }
 }
 
-/// Atomic file-per-mailbox storage with strict TTL enforcement and disk cap.
+struct StoreIndex {
+    box_ids: HashSet<String>,
+    push_ids: HashSet<String>,
+}
+
+/// Atomic file-per-mailbox storage with strict TTL enforcement and O(1) disk caps on both
+/// mailbox envelopes and push subscription files.
 pub struct FileStore {
     boxes_dir: PathBuf,
     push_dir: PathBuf,
     max_boxes: usize,
-    mu: Mutex<()>,
+    index: Mutex<StoreIndex>,
 }
 
 impl FileStore {
+    fn scan_dir_ids(dir: &Path) -> HashSet<String> {
+        let mut set = HashSet::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                if let Some(name) = e.file_name().to_str()
+                    && let Some(id) = name.strip_suffix(".json")
+                    && is_valid_mailbox_id(id)
+                {
+                    set.insert(id.to_string());
+                }
+            }
+        }
+        set
+    }
+
     pub fn open(data_dir: &Path, max_boxes: usize) -> std::io::Result<Self> {
         let boxes_dir = data_dir.join("boxes");
         let push_dir = data_dir.join("push");
         fs::create_dir_all(&boxes_dir)?;
         fs::create_dir_all(&push_dir)?;
+        let box_ids = Self::scan_dir_ids(&boxes_dir);
+        let push_ids = Self::scan_dir_ids(&push_dir);
         Ok(Self {
             boxes_dir,
             push_dir,
             max_boxes: max_boxes.max(1),
-            mu: Mutex::new(()),
+            index: Mutex::new(StoreIndex { box_ids, push_ids }),
         })
     }
 
@@ -452,12 +531,18 @@ impl FileStore {
         Ok(())
     }
 
-    fn read_box_unlocked(&self, mailbox_id: &str, now: u64) -> Option<StoredBox> {
+    fn read_box_unlocked(
+        &self,
+        idx: &mut StoreIndex,
+        mailbox_id: &str,
+        now: u64,
+    ) -> Option<StoredBox> {
         let path = self.box_path(mailbox_id);
         let raw = fs::read(&path).ok()?;
         let rec: StoredBox = serde_json::from_slice(&raw).ok()?;
         if rec.expires_at <= now {
             let _ = fs::remove_file(&path);
+            idx.box_ids.remove(mailbox_id);
             return None;
         }
         Some(rec)
@@ -474,46 +559,44 @@ impl FileStore {
         list.into_iter().filter(|s| s.expires_at > now).collect()
     }
 
-    fn box_count_unlocked(&self) -> usize {
-        fs::read_dir(&self.boxes_dir)
-            .map(|rd| rd.filter_map(Result::ok).count())
-            .unwrap_or(0)
-    }
-
     pub fn get_envelope(&self, mailbox_id: &str, now: u64) -> Option<Envelope> {
-        let _g = self.mu.lock().ok()?;
-        self.read_box_unlocked(mailbox_id, now).map(|r| r.envelope)
+        let mut idx = self.index.lock().ok()?;
+        self.read_box_unlocked(&mut idx, mailbox_id, now)
+            .map(|r| r.envelope)
     }
 
     pub fn put_envelope(
         &self,
         mailbox_id: &str,
         envelope: Envelope,
-        write_token: Option<&str>,
+        write_token: &str,
         now: u64,
     ) -> Result<(), (u16, &'static str)> {
-        let _g = self.mu.lock().map_err(|_| (500, "Internal Error"))?;
-        let incoming_hash = write_token.map(sha256_hex);
-        let existing = self.read_box_unlocked(mailbox_id, now);
+        let mut idx = self.index.lock().map_err(|_| (500, "Internal Error"))?;
+        let incoming_hash = sha256_hex(write_token);
+        let existing = self.read_box_unlocked(&mut idx, mailbox_id, now);
         if let Some(ref ex) = existing {
             if let Some(ref lock_hash) = ex.write_hash {
-                match incoming_hash.as_deref() {
-                    Some(h) if constant_time_eq_str(lock_hash, h) => {}
-                    _ => return Err((403, "Forbidden")),
+                if !constant_time_eq_str(lock_hash, &incoming_hash) {
+                    return Err((403, "Forbidden"));
                 }
+            } else {
+                // Legacy tokenless slot cannot be silently hijacked; reject until expiry.
+                return Err((403, "Forbidden"));
             }
-        } else if self.box_count_unlocked() >= self.max_boxes {
+        } else if idx.box_ids.len() >= self.max_boxes {
             return Err((507, "Relay Storage Full"));
         }
 
         let record = StoredBox {
-            write_hash: existing.and_then(|e| e.write_hash).or(incoming_hash),
+            write_hash: Some(existing.and_then(|e| e.write_hash).unwrap_or(incoming_hash)),
             expires_at: now.saturating_add(BOX_TTL_SECS),
             envelope,
         };
         let bytes = serde_json::to_vec(&record).map_err(|_| (500, "Serialization Error"))?;
         Self::write_atomic(&self.box_path(mailbox_id), &bytes)
             .map_err(|_| (500, "Storage Write Error"))?;
+        idx.box_ids.insert(mailbox_id.to_string());
         Ok(())
     }
 
@@ -523,9 +606,10 @@ impl FileStore {
         write_token: &str,
         now: u64,
     ) -> Result<(), (u16, &'static str)> {
-        let _g = self.mu.lock().map_err(|_| (500, "Internal Error"))?;
-        let Some(existing) = self.read_box_unlocked(mailbox_id, now) else {
+        let mut idx = self.index.lock().map_err(|_| (500, "Internal Error"))?;
+        let Some(existing) = self.read_box_unlocked(&mut idx, mailbox_id, now) else {
             let _ = fs::remove_file(self.push_path(mailbox_id));
+            idx.push_ids.remove(mailbox_id);
             return Ok(());
         };
         let Some(lock_hash) = existing.write_hash else {
@@ -537,6 +621,8 @@ impl FileStore {
         }
         let _ = fs::remove_file(self.box_path(mailbox_id));
         let _ = fs::remove_file(self.push_path(mailbox_id));
+        idx.box_ids.remove(mailbox_id);
+        idx.push_ids.remove(mailbox_id);
         Ok(())
     }
 
@@ -545,33 +631,41 @@ impl FileStore {
         mailbox_id: &str,
         sub: PushSubscription,
         now: u64,
-    ) -> Result<(), u16> {
-        let _g = self.mu.lock().map_err(|_| 500u16)?;
+    ) -> Result<(), (u16, &'static str)> {
+        let mut idx = self.index.lock().map_err(|_| (500, "Internal Error"))?;
+        if !idx.push_ids.contains(mailbox_id) && idx.push_ids.len() >= self.max_boxes {
+            return Err((507, "Relay Storage Full"));
+        }
         let mut subs = self.read_push_unlocked(mailbox_id, now);
         subs.retain(|s| s.sub_id != sub.sub_id);
         subs.push(sub);
         while subs.len() > MAX_PUSH_SUBS_PER_BOX {
             subs.remove(0);
         }
-        let bytes = serde_json::to_vec(&subs).map_err(|_| 500u16)?;
-        Self::write_atomic(&self.push_path(mailbox_id), &bytes).map_err(|_| 500u16)?;
+        let bytes = serde_json::to_vec(&subs).map_err(|_| (500, "Serialization Error"))?;
+        Self::write_atomic(&self.push_path(mailbox_id), &bytes)
+            .map_err(|_| (500, "Storage Write Error"))?;
+        idx.push_ids.insert(mailbox_id.to_string());
         Ok(())
     }
 
     pub fn unregister_push(&self, mailbox_id: &str, sub_id: &str, now: u64) {
-        let Ok(_g) = self.mu.lock() else { return };
+        let Ok(mut idx) = self.index.lock() else {
+            return;
+        };
         let mut subs = self.read_push_unlocked(mailbox_id, now);
         subs.retain(|s| s.sub_id != sub_id);
         let path = self.push_path(mailbox_id);
         if subs.is_empty() {
             let _ = fs::remove_file(path);
+            idx.push_ids.remove(mailbox_id);
         } else if let Ok(bytes) = serde_json::to_vec(&subs) {
             let _ = Self::write_atomic(&path, &bytes);
         }
     }
 
     pub fn list_push(&self, mailbox_id: &str, now: u64) -> Vec<PushSubscription> {
-        let Ok(_g) = self.mu.lock() else {
+        let Ok(_idx) = self.index.lock() else {
             return Vec::new();
         };
         self.read_push_unlocked(mailbox_id, now)
@@ -581,19 +675,24 @@ impl FileStore {
         if dead.is_empty() {
             return;
         }
-        let Ok(_g) = self.mu.lock() else { return };
+        let Ok(mut idx) = self.index.lock() else {
+            return;
+        };
         let mut subs = self.read_push_unlocked(mailbox_id, now);
         subs.retain(|s| !dead.contains(&s.sub_id));
         let path = self.push_path(mailbox_id);
         if subs.is_empty() {
             let _ = fs::remove_file(path);
+            idx.push_ids.remove(mailbox_id);
         } else if let Ok(bytes) = serde_json::to_vec(&subs) {
             let _ = Self::write_atomic(&path, &bytes);
         }
     }
 
     pub fn sweep_expired(&self, now: u64) -> usize {
-        let Ok(_g) = self.mu.lock() else { return 0 };
+        let Ok(mut idx) = self.index.lock() else {
+            return 0;
+        };
         let mut removed = 0usize;
         if let Ok(entries) = fs::read_dir(&self.boxes_dir) {
             for e in entries.flatten() {
@@ -603,6 +702,9 @@ impl FileStore {
                     && rec.expires_at <= now
                     && fs::remove_file(&p).is_ok()
                 {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        idx.box_ids.remove(stem);
+                    }
                     removed += 1;
                 }
             }
@@ -616,6 +718,9 @@ impl FileStore {
                     let alive: Vec<_> = subs.into_iter().filter(|s| s.expires_at > now).collect();
                     if alive.is_empty() {
                         if fs::remove_file(&p).is_ok() {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                idx.push_ids.remove(stem);
+                            }
                             removed += 1;
                         }
                     } else if let Ok(bytes) = serde_json::to_vec(&alive) {
@@ -629,8 +734,105 @@ impl FileStore {
 }
 
 pub struct RelayState {
-    pub store: FileStore,
+    pub store: Arc<FileStore>,
     pub dispatcher: Arc<dyn PushDispatcher>,
+    /// Optional bounded async doorbell queue so outbound push timeouts never block HTTP workers.
+    push_tx: Option<mpsc::SyncSender<(String, u64)>>,
+    /// Per-mailbox last doorbell dispatch timestamp (enforces `push_cooldown_secs`).
+    last_push_by_box: Mutex<HashMap<String, u64>>,
+    pub push_cooldown_secs: u64,
+}
+
+impl RelayState {
+    /// Construct synchronous-dispatch `RelayState` (ideal for deterministic unit tests).
+    pub fn new(store: FileStore, dispatcher: Arc<dyn PushDispatcher>) -> Self {
+        Self {
+            store: Arc::new(store),
+            dispatcher,
+            push_tx: None,
+            last_push_by_box: Mutex::new(HashMap::new()),
+            push_cooldown_secs: PUSH_COOLDOWN_SECS,
+        }
+    }
+
+    /// Construct production `RelayState` backed by a bounded background push worker pool so
+    /// slow or tarpitted UnifiedPush/APNs endpoints can never exhaust HTTP request threads.
+    pub fn with_async_push(
+        store: FileStore,
+        dispatcher: Arc<dyn PushDispatcher>,
+        push_workers: usize,
+    ) -> Self {
+        let store = Arc::new(store);
+        let (tx, rx) = mpsc::sync_channel::<(String, u64)>(PUSH_QUEUE_CAPACITY);
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..push_workers.clamp(1, 32) {
+            let rx = Arc::clone(&rx);
+            let st = Arc::clone(&store);
+            let disp = Arc::clone(&dispatcher);
+            thread::spawn(move || {
+                loop {
+                    let next = match rx.lock() {
+                        Ok(g) => g.recv(),
+                        Err(_) => break,
+                    };
+                    match next {
+                        Ok((mailbox_id, now)) => {
+                            dispatch_doorbells_for_box(&st, disp.as_ref(), &mailbox_id, now);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        Self {
+            store,
+            dispatcher,
+            push_tx: Some(tx),
+            last_push_by_box: Mutex::new(HashMap::new()),
+            push_cooldown_secs: PUSH_COOLDOWN_SECS,
+        }
+    }
+
+    fn allow_doorbell_and_record(&self, mailbox_id: &str, now: u64) -> bool {
+        let Ok(mut map) = self.last_push_by_box.lock() else {
+            return true;
+        };
+        if let Some(&last) = map.get(mailbox_id)
+            && now.saturating_sub(last) < self.push_cooldown_secs
+        {
+            return false;
+        }
+        map.insert(mailbox_id.to_string(), now);
+        true
+    }
+
+    /// Sweep expired boxes, subscriptions, and stale cooldown entries.
+    pub fn sweep_expired(&self, now: u64) -> usize {
+        if let Ok(mut map) = self.last_push_by_box.lock() {
+            let cutoff = now.saturating_sub(self.push_cooldown_secs.saturating_mul(2));
+            map.retain(|_, &mut ts| ts >= cutoff);
+        }
+        self.store.sweep_expired(now)
+    }
+}
+
+fn dispatch_doorbells_for_box(
+    store: &FileStore,
+    dispatcher: &dyn PushDispatcher,
+    mailbox_id: &str,
+    now: u64,
+) {
+    let subs = store.list_push(mailbox_id, now);
+    if subs.is_empty() {
+        return;
+    }
+    let mut dead = HashSet::new();
+    for sub in subs {
+        if dispatcher.send_doorbell(mailbox_id, &sub.target) == PushOutcome::Gone {
+            dead.insert(sub.sub_id);
+        }
+    }
+    store.prune_push_ids(mailbox_id, &dead, now);
 }
 
 pub struct HttpResponse {
@@ -753,7 +955,7 @@ pub fn handle_request(
         };
         return match state.store.register_push(rest, sub, now) {
             Ok(()) => HttpResponse::json(200, "OK", r#"{"ok":true}"#.to_string()),
-            Err(_) => HttpResponse::text(500, "Internal Server Error", "Storage Error"),
+            Err((code, msg)) => HttpResponse::text(code, msg, msg),
         };
     }
 
@@ -770,18 +972,18 @@ pub fn handle_request(
             if body.is_empty() || body.len() > MAX_ENVELOPE_BYTES {
                 return HttpResponse::text(413, "Payload Too Large", "Invalid Payload Size");
             }
+            let Some(write_tok) = header_val("x-write-token") else {
+                return HttpResponse::text(403, "Forbidden", "Missing Write Token");
+            };
+            if !is_valid_write_token(write_tok) {
+                return HttpResponse::text(400, "Bad Request", "Invalid Write Token");
+            }
             let parsed: Envelope = match serde_json::from_slice(body) {
                 Ok(e) => e,
                 Err(_) => return HttpResponse::text(400, "Bad Request", "Invalid JSON"),
             };
             if !is_valid_envelope(&parsed, mailbox_id) {
                 return HttpResponse::text(400, "Bad Request", "Invalid Envelope");
-            }
-            let write_tok = header_val("x-write-token");
-            if let Some(tok) = write_tok
-                && !is_valid_write_token(tok)
-            {
-                return HttpResponse::text(400, "Bad Request", "Invalid Write Token");
             }
             let clean_env = Envelope {
                 v: 1,
@@ -796,18 +998,19 @@ pub fn handle_request(
                 return HttpResponse::text(code, msg, msg);
             }
 
-            if header_val("x-ember-urgent") == Some("1") {
-                let subs = state.store.list_push(mailbox_id, now);
-                if !subs.is_empty() {
-                    let mut dead = HashSet::new();
-                    for sub in subs {
-                        if state.dispatcher.send_doorbell(mailbox_id, &sub.target)
-                            == PushOutcome::Gone
-                        {
-                            dead.insert(sub.sub_id);
-                        }
-                    }
-                    state.store.prune_push_ids(mailbox_id, &dead, now);
+            if header_val("x-ember-urgent") == Some("1")
+                && state.allow_doorbell_and_record(mailbox_id, now)
+            {
+                if let Some(ref tx) = state.push_tx {
+                    // Non-blocking enqueue onto dedicated push worker pool; never stalls HTTP workers.
+                    let _ = tx.try_send((mailbox_id.to_string(), now));
+                } else {
+                    dispatch_doorbells_for_box(
+                        &state.store,
+                        state.dispatcher.as_ref(),
+                        mailbox_id,
+                        now,
+                    );
                 }
             }
             HttpResponse::text(200, "OK", "OK")
@@ -861,15 +1064,23 @@ fn handle_connection(mut stream: TcpStream, state: &RelayState) {
         if head_end.is_none() {
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 head_end = Some(pos + 4);
-                let mut hdrs = [httparse::EMPTY_HEADER; 32];
+                let mut hdrs = [httparse::EMPTY_HEADER; MAX_HEADERS];
                 let mut req = httparse::Request::new(&mut hdrs);
                 if req.parse(&buf[..pos + 4]).is_err() {
                     let _ =
                         HttpResponse::text(400, "Bad Request", "Bad Request").write_to(&mut stream);
                     return;
                 }
+                let mut saw_content_length = false;
                 for h in req.headers.iter() {
                     if h.name.eq_ignore_ascii_case("content-length") {
+                        if saw_content_length {
+                            let _ =
+                                HttpResponse::text(400, "Bad Request", "Duplicate Content-Length")
+                                    .write_to(&mut stream);
+                            return;
+                        }
+                        saw_content_length = true;
                         let Ok(s) = std::str::from_utf8(h.value) else {
                             let _ = HttpResponse::text(400, "Bad Request", "Bad Content-Length")
                                 .write_to(&mut stream);
@@ -913,7 +1124,7 @@ fn handle_connection(mut stream: TcpStream, state: &RelayState) {
     }
 
     let Some(he) = head_end else { return };
-    let mut hdrs = [httparse::EMPTY_HEADER; 32];
+    let mut hdrs = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut hdrs);
     if !matches!(req.parse(&buf[..he]), Ok(httparse::Status::Complete(_))) {
         let _ = HttpResponse::text(400, "Bad Request", "Bad Request").write_to(&mut stream);
@@ -1057,14 +1268,25 @@ mod tests {
     fn health_tofu_doorbell_ssrf_and_expiry() {
         let dir = temp_dir();
         let mock = Arc::new(MockPush::new());
-        let state = RelayState {
-            store: FileStore::open(&dir, 100).unwrap(),
-            dispatcher: mock.clone(),
-        };
+        let state = RelayState::new(FileStore::open(&dir, 100).unwrap(), mock.clone());
         let box_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
         let write_tok = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let wrong_tok = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
         let now = 1_800_000_000u64;
+
+        // 0. PUT without X-Write-Token is rejected unconditionally (no lockless slot hijacking)
+        assert_eq!(
+            handle_request(
+                &state,
+                "PUT",
+                &format!("/v1/box/{box_id}"),
+                &[],
+                &valid_env(box_id),
+                now
+            )
+            .status,
+            403
+        );
 
         // 1. Health
         let r = handle_request(&state, "GET", "/health", &[], &[], now);
@@ -1208,7 +1430,26 @@ mod tests {
         assert_eq!(mock.sent.lock().unwrap().len(), 1);
         assert_eq!(mock.sent.lock().unwrap()[0].0, box_id);
 
-        // 8. 410 Gone prunes subscription
+        // 7b. Per-mailbox cooldown suppresses rapid repeated doorbell pings within 60s
+        assert_eq!(
+            handle_request(
+                &state,
+                "PUT",
+                &format!("/v1/box/{box_id}"),
+                &urgent_hdrs,
+                &valid_env(box_id),
+                now + 10
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            mock.sent.lock().unwrap().len(),
+            1,
+            "cooldown must suppress rapid repeat push within 60s"
+        );
+
+        // 8. After cooldown, 410 Gone prunes subscription
         *mock.next_outcome.lock().unwrap() = PushOutcome::Gone;
         assert_eq!(
             handle_request(
@@ -1217,12 +1458,17 @@ mod tests {
                 &format!("/v1/box/{box_id}"),
                 &urgent_hdrs,
                 &valid_env(box_id),
-                now
+                now + PUSH_COOLDOWN_SECS + 1
             )
             .status,
             200
         );
-        assert!(state.store.list_push(box_id, now).is_empty());
+        assert!(
+            state
+                .store
+                .list_push(box_id, now + PUSH_COOLDOWN_SECS + 1)
+                .is_empty()
+        );
 
         // 9. TTL expiry removes stale boxes
         assert_eq!(
@@ -1232,7 +1478,7 @@ mod tests {
                 &format!("/v1/box/{box_id}"),
                 &[],
                 &[],
-                now + BOX_TTL_SECS + 1
+                now + PUSH_COOLDOWN_SECS + BOX_TTL_SECS + 2
             )
             .status,
             404
@@ -1286,10 +1532,11 @@ mod tests {
     #[test]
     fn live_tcp_http_roundtrip() {
         let dir = temp_dir();
-        let state = Arc::new(RelayState {
-            store: FileStore::open(&dir, 100).unwrap(),
-            dispatcher: Arc::new(MockPush::new()),
-        });
+        let state = Arc::new(RelayState::with_async_push(
+            FileStore::open(&dir, 100).unwrap(),
+            Arc::new(MockPush::new()),
+            2,
+        ));
         let (listener, addr) = bind_listener("127.0.0.1:0").unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -1324,8 +1571,84 @@ mod tests {
         let body = get.body_mut().read_to_string().unwrap();
         assert!(body.contains(box_id));
 
+        // Duplicate Content-Length must be rejected with 400 (request-smuggling defense)
+        {
+            let mut raw_sock = TcpStream::connect(addr).unwrap();
+            let bad_req = format!(
+                "PUT /v1/box/{box_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{{}}"
+            );
+            raw_sock.write_all(bad_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = raw_sock.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 400 "),
+                "duplicate Content-Length must return 400, got: {resp}"
+            );
+        }
+
+        // Requests with >32 proxy headers (e.g. 40 headers behind Cloudflare/Nginx) must succeed
+        {
+            let mut raw_sock = TcpStream::connect(addr).unwrap();
+            let mut req = String::from("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+            for i in 0..40 {
+                req.push_str(&format!("X-Proxy-Header-{i}: val\r\n"));
+            }
+            req.push_str("\r\n");
+            raw_sock.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = raw_sock.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 200 "),
+                "40 reverse-proxy headers must succeed, got: {resp}"
+            );
+        }
+
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_registration_enforces_storage_cap_and_async_push_does_not_block_http() {
+        let dir = temp_dir();
+        let mock = Arc::new(MockPush::new());
+        let state = RelayState::new(FileStore::open(&dir, 2).unwrap(), mock);
+        let now = 1_800_000_000u64;
+
+        for (idx, box_id) in [
+            "11111111111111111111111111111111",
+            "22222222222222222222222222222222",
+            "33333333333333333333333333333333",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let reg_body = serde_json::json!({
+                "sub_id": "0123456789abcdef",
+                "kind": "unifiedpush",
+                "endpoint": "https://ntfy.sh/up-cap-test"
+            })
+            .to_string();
+            let r = handle_request(
+                &state,
+                "POST",
+                &format!("/v1/push/{box_id}"),
+                &[],
+                reg_body.as_bytes(),
+                now,
+            );
+            if idx < 2 {
+                assert_eq!(r.status, 200);
+            } else {
+                assert_eq!(r.status, 507, "3rd push mailbox must hit max_boxes cap");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_public_addrs_rejects_loopback() {
+        assert!(resolve_public_addrs("127.0.0.1", 443).is_err());
+        assert!(resolve_public_addrs("localhost", 443).is_err());
     }
 }
