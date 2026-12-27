@@ -16,11 +16,15 @@ Zero accounts, zero IP logging, zero analytics, zero JavaScript.
 ## API
 
 - `GET /health` — service status JSON.
-- `PUT /v1/box/<32-hex>` — store/update validated 4-field envelope (`X-Write-Token` header; optional `X-Ember-Urgent: 1` to ring registered mobile doorbells).
+- `PUT /v1/box/<32-hex>` — store/update validated 4-field envelope (requires `X-Write-Token` TOFU header; `X-Push-Hash` binds SHA-256 of the Circle-Key-derived `X-Push-Token`; optional `X-Ember-Urgent: 1` rings registered mobile doorbells).
 - `GET /v1/box/<32-hex>` — fetch latest ciphertext envelope (`404` if none / expired).
 - `DELETE /v1/box/<32-hex>` — clear slot and push subscriptions (requires matching `X-Write-Token`).
-- `POST /v1/push/<32-hex>` — register a content-free doorbell target (`unifiedpush` or `apns`).
-- `DELETE /v1/push/<32-hex>/<sub_id>` — unregister a doorbell target.
+- `POST /v1/push/<32-hex>` — register a content-free doorbell target (`unifiedpush` or `apns`); requires existing mailbox and matching `X-Push-Token`.
+- `DELETE /v1/push/<32-hex>/<sub_id>` — unregister a doorbell target (requires matching `X-Push-Token`).
+
+## Threat model boundary
+
+The relay never sees Circle Keys, device names, email contents, or alert text. Like any non-mixnet relay, the relay operator can observe client IP addresses, check-in cadence, when an anonymous mailbox sends `X-Ember-Urgent: 1`, and registered push targets (UnifiedPush host or APNs token). Self-host `ember-relay` if you want that metadata under your own control.
 
 ## Build & Run
 

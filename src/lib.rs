@@ -19,12 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,6 +40,7 @@ pub const MAX_PUSH_SUBS_PER_BOX: usize = 8;
 pub const BOX_TTL_SECS: u64 = 604_800; // 7 days
 pub const PUSH_TTL_SECS: u64 = 2_592_000; // 30 days
 pub const PUSH_COOLDOWN_SECS: u64 = 60; // Max 1 doorbell ping per mailbox per minute
+pub const MAX_PUSH_PER_HOST_PER_MIN: u32 = 30; // Anti-reflection cap per outbound UnifiedPush host
 pub const APNS_JWT_TTL_SECS: u64 = 2_700; // 45 min (Apple permits up to 60 min)
 pub const PUSH_QUEUE_CAPACITY: usize = 256;
 pub const DEFAULT_PUSH_WORKERS: usize = 4;
@@ -59,6 +61,8 @@ pub struct Envelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredBox {
     write_hash: Option<String>,
+    #[serde(default)]
+    push_hash: Option<String>,
     expires_at: u64,
     envelope: Envelope,
 }
@@ -140,6 +144,10 @@ pub fn is_valid_write_token(tok: &str) -> bool {
         && tok
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_valid_sha256_hex(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub fn is_valid_envelope(env: &Envelope, expected_mailbox: &str) -> bool {
@@ -287,16 +295,44 @@ pub fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, &'
     Ok(out)
 }
 
+/// Custom DNS resolver for `reqwest` that resolves once and rejects any host whose DNS
+/// answer contains a private, loopback, link-local, CGNAT, or reserved IP address.
+struct PublicOnlyDnsResolver;
+
+impl Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolve_public_addrs(&host, 0).map_err(|e| {
+                Box::new(std::io::Error::other(e)) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 pub struct LivePushDispatcher {
     apns: Option<ApnsConfig>,
+    /// Shared HTTP/1.1+2 client for UnifiedPush with custom `PublicOnlyDnsResolver` (zero per-request
+    /// Tokio runtime / TLS root allocation AND immune to DNS-rebinding TOCTOU).
+    up_client: Option<reqwest::blocking::Client>,
     /// Persistent HTTP/2 client reused for Apple APNs (`api.push.apple.com` requires HTTP/2).
     apns_client: Option<reqwest::blocking::Client>,
     /// Cached `(issued_at_unix, jwt)` rotated every 45 minutes per Apple APNs guidelines.
     apns_jwt_cache: Mutex<Option<(u64, String)>>,
+    /// Per-host UnifiedPush outbound rate limit `(window_start_unix, count)`.
+    host_rate: Mutex<HashMap<String, (u64, u32)>>,
 }
 
 impl LivePushDispatcher {
     pub fn new(apns: Option<ApnsConfig>) -> Self {
+        let up_client = reqwest::blocking::Client::builder()
+            .timeout(PUSH_HTTP_TIMEOUT)
+            .redirect(RedirectPolicy::none())
+            .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+            .build()
+            .ok();
         let apns_client = if apns.is_some() {
             reqwest::blocking::Client::builder()
                 .timeout(PUSH_HTTP_TIMEOUT)
@@ -309,8 +345,30 @@ impl LivePushDispatcher {
         };
         Self {
             apns,
+            up_client,
             apns_client,
             apns_jwt_cache: Mutex::new(None),
+            host_rate: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn allow_host_push(&self, host: &str, now: u64) -> bool {
+        let Ok(mut map) = self.host_rate.lock() else {
+            return false;
+        };
+        if map.len() > 4096 {
+            let cutoff = now.saturating_sub(120);
+            map.retain(|_, (ts, _)| *ts >= cutoff);
+        }
+        let entry = map.entry(host.to_ascii_lowercase()).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= 60 {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < MAX_PUSH_PER_HOST_PER_MIN {
+            entry.1 += 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -363,9 +421,12 @@ impl PushDispatcher for LivePushDispatcher {
     fn send_doorbell(&self, mailbox_id: &str, target: &PushTarget) -> PushOutcome {
         match target {
             PushTarget::Unifiedpush { endpoint } => {
-                // Resolve DNS ONCE, verify all returned IPs are public, and pin those exact
-                // SocketAddrs into the reqwest client so a second DNS lookup (DNS rebinding
-                // TOCTOU) is impossible.
+                // Uses one shared client backed by `PublicOnlyDnsResolver` so every connect-time
+                // DNS resolution is validated against private/loopback/reserved IPs with zero
+                // per-request Tokio runtime allocation and zero DNS-rebinding TOCTOU.
+                let Some(client) = &self.up_client else {
+                    return PushOutcome::Failed;
+                };
                 let Ok(parsed) = Url::parse(endpoint) else {
                     return PushOutcome::Failed;
                 };
@@ -375,18 +436,9 @@ impl PushDispatcher for LivePushDispatcher {
                 let Some(host) = parsed.host_str() else {
                     return PushOutcome::Failed;
                 };
-                let port = parsed.port_or_known_default().unwrap_or(443);
-                let Ok(pinned_addrs) = resolve_public_addrs(host, port) else {
+                if !self.allow_host_push(host, now_unix_secs()) {
                     return PushOutcome::Failed;
-                };
-                let Ok(client) = reqwest::blocking::Client::builder()
-                    .timeout(PUSH_HTTP_TIMEOUT)
-                    .redirect(RedirectPolicy::none())
-                    .resolve_to_addrs(host, &pinned_addrs)
-                    .build()
-                else {
-                    return PushOutcome::Failed;
-                };
+                }
 
                 let body = serde_json::json!({ "v": 1, "mailbox_id": mailbox_id }).to_string();
                 match client
@@ -518,14 +570,16 @@ impl FileStore {
     fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let tmp = path.with_extension("json.tmp");
         {
-            let mut f = fs::File::create(&tmp)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
             f.write_all(data)?;
             f.sync_all()?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
         fs::rename(&tmp, path)?;
         Ok(())
@@ -570,6 +624,7 @@ impl FileStore {
         mailbox_id: &str,
         envelope: Envelope,
         write_token: &str,
+        push_hash: Option<&str>,
         now: u64,
     ) -> Result<(), (u16, &'static str)> {
         let mut idx = self.index.lock().map_err(|_| (500, "Internal Error"))?;
@@ -588,8 +643,11 @@ impl FileStore {
             return Err((507, "Relay Storage Full"));
         }
 
+        let existing_write = existing.as_ref().and_then(|e| e.write_hash.clone());
+        let existing_push = existing.as_ref().and_then(|e| e.push_hash.clone());
         let record = StoredBox {
-            write_hash: Some(existing.and_then(|e| e.write_hash).unwrap_or(incoming_hash)),
+            write_hash: Some(existing_write.unwrap_or(incoming_hash)),
+            push_hash: existing_push.or_else(|| push_hash.map(str::to_string)),
             expires_at: now.saturating_add(BOX_TTL_SECS),
             envelope,
         };
@@ -597,6 +655,26 @@ impl FileStore {
         Self::write_atomic(&self.box_path(mailbox_id), &bytes)
             .map_err(|_| (500, "Storage Write Error"))?;
         idx.box_ids.insert(mailbox_id.to_string());
+        Ok(())
+    }
+
+    fn verify_push_auth_unlocked(
+        &self,
+        idx: &mut StoreIndex,
+        mailbox_id: &str,
+        push_token: &str,
+        now: u64,
+    ) -> Result<(), (u16, &'static str)> {
+        let Some(existing) = self.read_box_unlocked(idx, mailbox_id, now) else {
+            return Err((404, "Mailbox Not Found"));
+        };
+        let Some(ref expected_hash) = existing.push_hash else {
+            return Err((403, "Forbidden"));
+        };
+        let incoming_hash = sha256_hex(push_token);
+        if !constant_time_eq_str(expected_hash, &incoming_hash) {
+            return Err((403, "Forbidden"));
+        }
         Ok(())
     }
 
@@ -629,10 +707,12 @@ impl FileStore {
     pub fn register_push(
         &self,
         mailbox_id: &str,
+        push_token: &str,
         sub: PushSubscription,
         now: u64,
     ) -> Result<(), (u16, &'static str)> {
         let mut idx = self.index.lock().map_err(|_| (500, "Internal Error"))?;
+        self.verify_push_auth_unlocked(&mut idx, mailbox_id, push_token, now)?;
         if !idx.push_ids.contains(mailbox_id) && idx.push_ids.len() >= self.max_boxes {
             return Err((507, "Relay Storage Full"));
         }
@@ -649,10 +729,15 @@ impl FileStore {
         Ok(())
     }
 
-    pub fn unregister_push(&self, mailbox_id: &str, sub_id: &str, now: u64) {
-        let Ok(mut idx) = self.index.lock() else {
-            return;
-        };
+    pub fn unregister_push(
+        &self,
+        mailbox_id: &str,
+        push_token: &str,
+        sub_id: &str,
+        now: u64,
+    ) -> Result<(), (u16, &'static str)> {
+        let mut idx = self.index.lock().map_err(|_| (500, "Internal Error"))?;
+        self.verify_push_auth_unlocked(&mut idx, mailbox_id, push_token, now)?;
         let mut subs = self.read_push_unlocked(mailbox_id, now);
         subs.retain(|s| s.sub_id != sub_id);
         let path = self.push_path(mailbox_id);
@@ -662,6 +747,7 @@ impl FileStore {
         } else if let Ok(bytes) = serde_json::to_vec(&subs) {
             let _ = Self::write_atomic(&path, &bytes);
         }
+        Ok(())
     }
 
     pub fn list_push(&self, mailbox_id: &str, now: u64) -> Vec<PushSubscription> {
@@ -933,14 +1019,31 @@ pub fn handle_request(
             if method != "DELETE" {
                 return HttpResponse::text(405, "Method Not Allowed", "Method Not Allowed");
             }
-            state.store.unregister_push(mailbox_id, sub_id, now);
-            return HttpResponse::no_content();
+            let Some(push_tok) = header_val("x-push-token") else {
+                return HttpResponse::text(403, "Forbidden", "Missing Push Token");
+            };
+            if !is_valid_write_token(push_tok) {
+                return HttpResponse::text(403, "Forbidden", "Invalid Push Token");
+            }
+            return match state
+                .store
+                .unregister_push(mailbox_id, push_tok, sub_id, now)
+            {
+                Ok(()) => HttpResponse::no_content(),
+                Err((code, msg)) => HttpResponse::text(code, msg, msg),
+            };
         }
         if !is_valid_mailbox_id(rest) {
             return HttpResponse::text(404, "Not Found", "Not Found");
         }
         if method != "POST" {
             return HttpResponse::text(405, "Method Not Allowed", "Method Not Allowed");
+        }
+        let Some(push_tok) = header_val("x-push-token") else {
+            return HttpResponse::text(403, "Forbidden", "Missing Push Token");
+        };
+        if !is_valid_write_token(push_tok) {
+            return HttpResponse::text(403, "Forbidden", "Invalid Push Token");
         }
         if body.is_empty() || body.len() > MAX_PUSH_BODY_BYTES {
             return HttpResponse::text(413, "Payload Too Large", "Invalid Payload Size");
@@ -953,7 +1056,7 @@ pub fn handle_request(
             Ok(s) => s,
             Err(_) => return HttpResponse::text(400, "Bad Request", "Invalid Push Subscription"),
         };
-        return match state.store.register_push(rest, sub, now) {
+        return match state.store.register_push(rest, push_tok, sub, now) {
             Ok(()) => HttpResponse::json(200, "OK", r#"{"ok":true}"#.to_string()),
             Err((code, msg)) => HttpResponse::text(code, msg, msg),
         };
@@ -978,6 +1081,12 @@ pub fn handle_request(
             if !is_valid_write_token(write_tok) {
                 return HttpResponse::text(400, "Bad Request", "Invalid Write Token");
             }
+            let push_hash = header_val("x-push-hash");
+            if let Some(ph) = push_hash
+                && !is_valid_sha256_hex(ph)
+            {
+                return HttpResponse::text(400, "Bad Request", "Invalid Push Hash");
+            }
             let parsed: Envelope = match serde_json::from_slice(body) {
                 Ok(e) => e,
                 Err(_) => return HttpResponse::text(400, "Bad Request", "Invalid JSON"),
@@ -993,7 +1102,7 @@ pub fn handle_request(
             };
             if let Err((code, msg)) = state
                 .store
-                .put_envelope(mailbox_id, clean_env, write_tok, now)
+                .put_envelope(mailbox_id, clean_env, write_tok, push_hash, now)
             {
                 return HttpResponse::text(code, msg, msg);
             }
@@ -1039,6 +1148,7 @@ pub fn handle_request(
 }
 
 fn handle_connection(mut stream: TcpStream, state: &RelayState) {
+    let deadline = Instant::now() + SOCKET_IO_TIMEOUT;
     let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
 
@@ -1049,9 +1159,34 @@ fn handle_connection(mut stream: TcpStream, state: &RelayState) {
     let mut content_length: usize = 0;
 
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ =
+                HttpResponse::text(408, "Request Timeout", "Request Timeout").write_to(&mut stream);
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+
         let n = match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => {
+                if let Some(he) = head_end
+                    && buf.len() < he + content_length
+                {
+                    let _ = HttpResponse::text(400, "Bad Request", "Truncated Body")
+                        .write_to(&mut stream);
+                    return;
+                }
+                break;
+            }
             Ok(n) => n,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                let _ = HttpResponse::text(408, "Request Timeout", "Request Timeout")
+                    .write_to(&mut stream);
+                return;
+            }
             Err(_) => return,
         };
         if buf.len() + n > max_total {
@@ -1272,6 +1407,9 @@ mod tests {
         let box_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
         let write_tok = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let wrong_tok = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let push_tok = "PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP";
+        let wrong_push_tok = "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+        let push_hash = sha256_hex(push_tok);
         let now = 1_800_000_000u64;
 
         // 0. PUT without X-Write-Token is rejected unconditionally (no lockless slot hijacking)
@@ -1286,6 +1424,39 @@ mod tests {
             )
             .status,
             403
+        );
+
+        // 0b. Push registration for nonexistent mailbox or without X-Push-Token is rejected
+        let reg_body = serde_json::json!({
+            "sub_id": "0123456789abcdef",
+            "kind": "unifiedpush",
+            "endpoint": "https://ntfy.sh/up-ember-rust-test"
+        })
+        .to_string();
+        assert_eq!(
+            handle_request(
+                &state,
+                "POST",
+                &format!("/v1/push/{box_id}"),
+                &[],
+                reg_body.as_bytes(),
+                now
+            )
+            .status,
+            403
+        );
+        let push_hdrs = vec![("X-Push-Token".to_string(), push_tok.to_string())];
+        assert_eq!(
+            handle_request(
+                &state,
+                "POST",
+                &format!("/v1/push/{box_id}"),
+                &push_hdrs,
+                reg_body.as_bytes(),
+                now
+            )
+            .status,
+            404
         );
 
         // 1. Health
@@ -1306,8 +1477,11 @@ mod tests {
             413
         );
 
-        // 4. PUT with TOFU token + GET returns clean 4-field envelope only
-        let hdrs = vec![("X-Write-Token".to_string(), write_tok.to_string())];
+        // 4. PUT with TOFU token + X-Push-Hash + GET returns clean 4-field envelope only
+        let hdrs = vec![
+            ("X-Write-Token".to_string(), write_tok.to_string()),
+            ("X-Push-Hash".to_string(), push_hash.clone()),
+        ];
         let r = handle_request(
             &state,
             "PUT",
@@ -1323,6 +1497,7 @@ mod tests {
         let body_str = String::from_utf8(g.body).unwrap();
         assert!(!body_str.contains("extra_junk"));
         assert!(!body_str.contains("write_hash"));
+        assert!(!body_str.contains("push_hash"));
 
         // 5. Wrong/missing token rejected with 403
         assert_eq!(
@@ -1351,7 +1526,7 @@ mod tests {
             403
         );
 
-        // 6. SSRF rejection on push registration
+        // 6. SSRF rejection on push registration (even with valid X-Push-Token)
         for bad_ep in [
             "http://ntfy.sh/test",
             "https://127.0.0.1/hook",
@@ -1370,31 +1545,53 @@ mod tests {
                 &state,
                 "POST",
                 &format!("/v1/push/{box_id}"),
-                &[],
+                &push_hdrs,
                 pbody.as_bytes(),
                 now,
             );
             assert_eq!(pr.status, 400, "should reject {bad_ep}");
         }
 
-        // 7. Register UnifiedPush doorbell -> calm PUT does NOT ring, urgent PUT rings
-        let reg_body = serde_json::json!({
-            "sub_id": "0123456789abcdef",
-            "kind": "unifiedpush",
-            "endpoint": "https://ntfy.sh/up-ember-rust-test"
-        })
-        .to_string();
+        // 6b. Wrong X-Push-Token cannot register or evict legitimate helper subscriptions
+        let bad_push_hdrs = vec![("X-Push-Token".to_string(), wrong_push_tok.to_string())];
         assert_eq!(
             handle_request(
                 &state,
                 "POST",
                 &format!("/v1/push/{box_id}"),
-                &[],
+                &bad_push_hdrs,
+                reg_body.as_bytes(),
+                now
+            )
+            .status,
+            403
+        );
+
+        // 7. Register UnifiedPush doorbell with valid X-Push-Token -> calm PUT does NOT ring, urgent PUT rings
+        assert_eq!(
+            handle_request(
+                &state,
+                "POST",
+                &format!("/v1/push/{box_id}"),
+                &push_hdrs,
                 reg_body.as_bytes(),
                 now
             )
             .status,
             200
+        );
+        // Attacker with wrong X-Push-Token cannot delete helper subscription either
+        assert_eq!(
+            handle_request(
+                &state,
+                "DELETE",
+                &format!("/v1/push/{box_id}/0123456789abcdef"),
+                &bad_push_hdrs,
+                &[],
+                now
+            )
+            .status,
+            403
         );
 
         assert_eq!(
@@ -1609,11 +1806,19 @@ mod tests {
     }
 
     #[test]
-    fn push_registration_enforces_storage_cap_and_async_push_does_not_block_http() {
+    fn push_registration_enforces_storage_cap_and_per_host_rate_limit() {
         let dir = temp_dir();
         let mock = Arc::new(MockPush::new());
         let state = RelayState::new(FileStore::open(&dir, 2).unwrap(), mock);
         let now = 1_800_000_000u64;
+        let write_tok = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let push_tok = "PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP";
+        let push_hash = sha256_hex(push_tok);
+        let put_hdrs = vec![
+            ("X-Write-Token".to_string(), write_tok.to_string()),
+            ("X-Push-Hash".to_string(), push_hash),
+        ];
+        let push_hdrs = vec![("X-Push-Token".to_string(), push_tok.to_string())];
 
         for (idx, box_id) in [
             "11111111111111111111111111111111",
@@ -1623,26 +1828,97 @@ mod tests {
         .iter()
         .enumerate()
         {
-            let reg_body = serde_json::json!({
-                "sub_id": "0123456789abcdef",
-                "kind": "unifiedpush",
-                "endpoint": "https://ntfy.sh/up-cap-test"
-            })
-            .to_string();
-            let r = handle_request(
+            let pr_put = handle_request(
                 &state,
-                "POST",
-                &format!("/v1/push/{box_id}"),
-                &[],
-                reg_body.as_bytes(),
+                "PUT",
+                &format!("/v1/box/{box_id}"),
+                &put_hdrs,
+                &valid_env(box_id),
                 now,
             );
             if idx < 2 {
+                assert_eq!(pr_put.status, 200);
+                let reg_body = serde_json::json!({
+                    "sub_id": "0123456789abcdef",
+                    "kind": "unifiedpush",
+                    "endpoint": "https://ntfy.sh/up-cap-test"
+                })
+                .to_string();
+                let r = handle_request(
+                    &state,
+                    "POST",
+                    &format!("/v1/push/{box_id}"),
+                    &push_hdrs,
+                    reg_body.as_bytes(),
+                    now,
+                );
                 assert_eq!(r.status, 200);
             } else {
-                assert_eq!(r.status, 507, "3rd push mailbox must hit max_boxes cap");
+                assert_eq!(pr_put.status, 507, "3rd mailbox must hit max_boxes cap");
+                // Push for non-existent 3rd mailbox is rejected with 404 (cannot bypass cap)
+                let reg_body = serde_json::json!({
+                    "sub_id": "0123456789abcdef",
+                    "kind": "unifiedpush",
+                    "endpoint": "https://ntfy.sh/up-cap-test"
+                })
+                .to_string();
+                let r = handle_request(
+                    &state,
+                    "POST",
+                    &format!("/v1/push/{box_id}"),
+                    &push_hdrs,
+                    reg_body.as_bytes(),
+                    now,
+                );
+                assert_eq!(r.status, 404);
             }
         }
+
+        // Per-host outbound UnifiedPush reflection cap
+        let live = LivePushDispatcher::new(None);
+        for _ in 0..MAX_PUSH_PER_HOST_PER_MIN {
+            assert!(live.allow_host_push("ntfy.sh", now));
+        }
+        assert!(
+            !live.allow_host_push("ntfy.sh", now + 5),
+            "exceeding per-host cap must be throttled"
+        );
+        assert!(
+            live.allow_host_push("ntfy.sh", now + 61),
+            "window resets after 60s"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_body_returns_400() {
+        let dir = temp_dir();
+        let state = Arc::new(RelayState::new(
+            FileStore::open(&dir, 10).unwrap(),
+            Arc::new(MockPush::new()),
+        ));
+        let (listener, addr) = bind_listener("127.0.0.1:0").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let st_bg = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            let _ = serve(listener, st_bg, 2, stop_bg);
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        let partial = "PUT /v1/box/00112233445566778899aabbccddeeff HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{";
+        sock.write_all(partial.as_bytes()).unwrap();
+        sock.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = String::new();
+        let _ = sock.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 "),
+            "truncated body must return 400, got: {resp}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
     }
 
